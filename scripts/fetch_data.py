@@ -9,6 +9,7 @@ Deps: pip install requests yfinance lxml
 """
 
 import json
+import os
 import re
 import sys
 import time
@@ -24,8 +25,10 @@ BERKSHIRE_CIK = "0001067983"
 EDGAR_ARCHIVES = "https://www.sec.gov/Archives/edgar/"
 OUTPUT_PATH = Path(__file__).parent.parent / "data" / "portfolio.json"
 
+# SEC requires a User-Agent with contact info. Set the CONTACT_EMAIL repo variable.
+CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL") or "research@example.com"
 HEADERS = {
-    "User-Agent": "BuffettTracker research@example.com",
+    "User-Agent": f"BuffettTracker {CONTACT_EMAIL}",
     "Accept-Encoding": "gzip, deflate",
 }
 
@@ -79,6 +82,14 @@ def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def describe_http_error(e: Exception) -> str:
+    """Include SEC's response body in errors: EDGAR explains 4xx rejections there."""
+    resp = getattr(e, "response", None)
+    if resp is not None and resp.text:
+        return f"{e} | SEC response: {resp.text.strip()[:300]}"
+    return str(e)
+
+
 # ── EDGAR Helpers ─────────────────────────────────────────────────────────────
 
 def get_latest_13f_accession():
@@ -87,7 +98,7 @@ def get_latest_13f_accession():
     url = (
         "https://www.sec.gov/cgi-bin/browse-edgar"
         "?action=getcompany&CIK=0001067983&type=13F-HR"
-        "&dateb=&owner=include&count=5&output=atom"
+        "&dateb=&owner=include&count=10&output=atom"
     )
     resp = requests.get(url, headers=HEADERS, timeout=30)
     resp.raise_for_status()
@@ -324,7 +335,8 @@ def main():
     try:
         acc_no, acc_fmt, filing_date, period = get_latest_13f_accession()
     except Exception as e:
-        log(f"EDGAR fetch failed: {e}")
+        log(f"EDGAR fetch failed: {describe_http_error(e)}")
+        print(f"::error title=EDGAR fetch failed::{describe_http_error(e)}", flush=True)
         sys.exit(1)
 
     try:
@@ -338,7 +350,7 @@ def main():
         if len(holdings) == 0:
             raise RuntimeError("Parsed 0 holdings — wrong XML file")
     except Exception as e:
-        log(f"Failed to fetch/parse holdings XML: {e}")
+        log(f"Failed to fetch/parse holdings XML: {describe_http_error(e)}")
         log("Falling back to previous data...")
         if previous_holdings:
             holdings = previous_holdings

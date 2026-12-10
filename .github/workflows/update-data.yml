@@ -7,25 +7,30 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch: # Also allow manual trigger from GitHub UI
 
+concurrency:
+  group: update-portfolio-data
+  cancel-in-progress: false
+
 jobs:
   fetch-and-commit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write  # needed to push back to the repo
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: Cache pip dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-${{ hashFiles('scripts/requirements.txt') }}
@@ -44,7 +49,11 @@ jobs:
       - name: Check if data changed
         id: diff
         run: |
-          git diff --quiet data/portfolio.json && echo "changed=false" >> $GITHUB_OUTPUT || echo "changed=true" >> $GITHUB_OUTPUT
+          if [ -n "$(git status --porcelain -- data/portfolio.json)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit and push updated data
         if: steps.diff.outputs.changed == 'true'
@@ -53,7 +62,11 @@ jobs:
           git config user.email "actions@github.com"
           git add data/portfolio.json
           git commit -m "chore: update portfolio data [$(date -u '+%Y-%m-%d %H:%M UTC')]"
-          git push
+          # Rebase onto any commits pushed while the job ran, then push.
+          if ! git pull --rebase origin "${GITHUB_REF_NAME}" || ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "::error title=Push failed::Could not push data/portfolio.json to ${GITHUB_REF_NAME}. Check branch protection and that Settings > Actions > Workflow permissions allows read and write."
+            exit 1
+          fi
 
       - name: No changes detected
         if: steps.diff.outputs.changed == 'false'
