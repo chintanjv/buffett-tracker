@@ -82,6 +82,20 @@ def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+STALE_AFTER_DAYS = 3  # fail (and email) only if SEC stays unreachable this long
+
+
+def data_age_days(last_updated):
+    """Days since the previous successful run's meta.last_updated, or None if unknown."""
+    try:
+        then = datetime.fromisoformat(last_updated)
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - then).total_seconds() / 86400
+
+
 def describe_http_error(e: Exception) -> str:
     """Include SEC's response body in errors: EDGAR explains 4xx rejections there."""
     resp = getattr(e, "response", None)
@@ -92,16 +106,64 @@ def describe_http_error(e: Exception) -> str:
 
 # ── EDGAR Helpers ─────────────────────────────────────────────────────────────
 
+RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def sec_get(url: str, timeout: int = 30, attempts: int = 4) -> requests.Response:
+    """GET from SEC, retrying timeouts, rate limits and server errors with backoff (5s, 15s, 45s)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=timeout)
+            if resp.status_code not in RETRY_STATUS:
+                resp.raise_for_status()
+                return resp
+            err: Exception = requests.HTTPError(f"{resp.status_code} from {url}", response=resp)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            err = e
+        if attempt == attempts:
+            raise err
+        delay = 5 * 3 ** (attempt - 1)
+        log(f"SEC request failed ({err}); retry {attempt}/{attempts - 1} in {delay}s")
+        time.sleep(delay)
+    raise RuntimeError("unreachable")
+
+
 def get_latest_13f_accession():
-    """Return (accession_no, filing_date, period_of_report) for the latest 13F-HR."""
+    """Return (accession_no, accession_fmt, filing_date, period_of_report) for the latest 13F-HR.
+
+    Uses SEC's JSON submissions API first and the browse-edgar Atom feed as a fallback,
+    so a change to one of them does not stop the job.
+    """
+    try:
+        return latest_13f_from_submissions_api()
+    except Exception as e:
+        log(f"Submissions API failed ({describe_http_error(e)}); trying the EDGAR Atom feed")
+        return latest_13f_from_atom_feed()
+
+
+def latest_13f_from_submissions_api():
+    log("Fetching EDGAR submissions API...")
+    data = sec_get(f"https://data.sec.gov/submissions/CIK{BERKSHIRE_CIK}.json").json()
+    recent = data["filings"]["recent"]
+    for i, form in enumerate(recent["form"]):
+        if form == "13F-HR":
+            acc_fmt = recent["accessionNumber"][i]
+            filing_date = recent["filingDate"][i]
+            period = recent["reportDate"][i]
+            log(f"Latest 13F: {acc_fmt} filed {filing_date}, period {period}")
+            return acc_fmt.replace("-", ""), acc_fmt, filing_date, period
+    raise RuntimeError("No 13F-HR filing in the submissions API's recent filings")
+
+
+def latest_13f_from_atom_feed():
+    """Return (accession_no, accession_fmt, filing_date, period_of_report) from the Atom feed."""
     log("Fetching EDGAR submissions index...")
     url = (
         "https://www.sec.gov/cgi-bin/browse-edgar"
         "?action=getcompany&CIK=0001067983&type=13F-HR"
         "&dateb=&owner=include&count=10&output=atom"
     )
-    resp = requests.get(url, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = sec_get(url)
 
     accessions = re.findall(r'<accession-number>(\d{10}-\d{2}-\d{6})</accession-number>', resp.text)
     dates = re.findall(r'<filing-date>(\d{4}-\d{2}-\d{2})</filing-date>', resp.text)
@@ -136,8 +198,7 @@ def find_holdings_xml_url(cik: str, accession_no: str) -> str:
 
     index_html_url = f"{base}{folder}-index.htm"
     log(f"Scanning filing index for XML: {index_html_url}")
-    resp = requests.get(index_html_url, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = sec_get(index_html_url)
 
     matches = re.findall(r'href="(/Archives/edgar/data/[^"]+\.xml)"', resp.text, re.I)
 
@@ -323,11 +384,13 @@ def main():
     log("=== Buffett Tracker — Data Fetch Starting ===")
 
     previous_holdings = []
+    prev_updated = None
     if OUTPUT_PATH.exists():
         try:
             with open(OUTPUT_PATH) as f:
                 prev_data = json.load(f)
                 previous_holdings = prev_data.get("holdings", [])
+                prev_updated = prev_data.get("meta", {}).get("last_updated")
             log(f"Loaded {len(previous_holdings)} holdings from previous run for diff")
         except Exception as e:
             log(f"Could not load previous data: {e}")
@@ -335,16 +398,22 @@ def main():
     try:
         acc_no, acc_fmt, filing_date, period = get_latest_13f_accession()
     except Exception as e:
-        log(f"EDGAR fetch failed: {describe_http_error(e)}")
-        print(f"::error title=EDGAR fetch failed::{describe_http_error(e)}", flush=True)
+        reason = describe_http_error(e)
+        log(f"EDGAR fetch failed: {reason}")
+        age = data_age_days(prev_updated)
+        if age is not None and age < STALE_AFTER_DAYS:
+            # A short SEC outage: keep the current data and try again on the next scheduled run.
+            print(f"::warning title=EDGAR unavailable, kept existing data::Data is {age:.1f} days old "
+                  f"(fails after {STALE_AFTER_DAYS}). {reason}", flush=True)
+            sys.exit(0)
+        print(f"::error title=EDGAR fetch failed::Data is {'unknown' if age is None else f'{age:.1f} days'} old. {reason}", flush=True)
         sys.exit(1)
 
     try:
         xml_url = find_holdings_xml_url(BERKSHIRE_CIK, acc_no)
         log(f"Fetching holdings XML: {xml_url}")
         time.sleep(0.5)
-        xml_resp = requests.get(xml_url, headers=HEADERS, timeout=60)
-        xml_resp.raise_for_status()
+        xml_resp = sec_get(xml_url, timeout=60)
         holdings = parse_13f_xml(xml_resp.text)
         log(f"Parsed {len(holdings)} holdings from XML")
         if len(holdings) == 0:
