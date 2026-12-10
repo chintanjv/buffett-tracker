@@ -9,6 +9,7 @@ Deps: pip install requests yfinance lxml
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -278,6 +279,15 @@ def parse_13f_xml(xml_text: str) -> list[dict]:
 
 # ── Price Enrichment ──────────────────────────────────────────────────────────
 
+def valid_price(p):
+    """A usable price, or None. yfinance returns NaN for tickers whose download failed."""
+    try:
+        p = float(p)
+    except (TypeError, ValueError):
+        return None
+    return p if math.isfinite(p) and p > 0 else None
+
+
 def enrich_with_prices(holdings: list[dict]) -> list[dict]:
     """Add current price and sector to each holding. Keep SEC filing values intact."""
     tickers = [h["ticker"] for h in holdings if h["ticker"]]
@@ -296,12 +306,12 @@ def enrich_with_prices(holdings: list[dict]) -> list[dict]:
             t = h.get("ticker", "")
             if not t:
                 continue
-            price = closes.get(t)
+            price = valid_price(closes.get(t))
             if price is None:
                 time.sleep(0.3)
                 try:
                     info = yf.Ticker(t).fast_info
-                    price = getattr(info, "last_price", None)
+                    price = valid_price(getattr(info, "last_price", None))
                 except Exception:
                     price = None
 
