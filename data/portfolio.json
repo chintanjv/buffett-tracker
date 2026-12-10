@@ -1,6 +1,6 @@
 {
   "meta": {
-    "last_updated": "2026-12-10T22:34:38.513084+00:00",
+    "last_updated": "2026-12-10T22:35:23.091040+00:00",
     "filing_date": "2026-11-16",
     "period_of_report": "2026-09-30",
     "quarter": "Q3 2026",
@@ -855,7 +855,7 @@
       "name": "CAPITAL ONE FINL CORP",
       "value_thousands": 222030,
       "shares": 1150000,
-      "price": NaN,
+      "price": 170.0,
       "sector": "Financials",
       "portfolio_pct": 0.07,
       "prev_shares": 1150000,
