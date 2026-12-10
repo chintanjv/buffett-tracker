@@ -63,10 +63,16 @@ jobs:
           git add data/portfolio.json
           git commit -m "chore: update portfolio data [$(date -u '+%Y-%m-%d %H:%M UTC')]"
           # Rebase onto any commits pushed while the job ran, then push.
-          if ! git pull --rebase origin "${GITHUB_REF_NAME}" || ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
-            echo "::error title=Push failed::Could not push data/portfolio.json to ${GITHUB_REF_NAME}. Check branch protection and that Settings > Actions > Workflow permissions allows read and write."
-            exit 1
-          fi
+          # Retries cover transient GitHub errors such as "fatal error in commit_refs_rules".
+          for attempt in 1 2 3 4; do
+            if git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed; retrying in $((attempt * 20))s"
+            sleep $((attempt * 20))
+          done
+          echo "::error title=Push failed::Could not push data/portfolio.json to ${GITHUB_REF_NAME} after 4 attempts. Check branch protection and that Settings > Actions > Workflow permissions allows read and write."
+          exit 1
 
       - name: No changes detected
         if: steps.diff.outputs.changed == 'false'
